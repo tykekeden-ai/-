@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>パドルゲーム</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #101820;
+      color: #f4f4f4;
+      font-family: system-ui, sans-serif;
+    }
+
+    main {
+      width: min(900px, 94vw);
+      text-align: center;
+    }
+
+    .buttons {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      padding: 10px 14px;
+      border: 0;
+      border-radius: 8px;
+      background: #70e1c1;
+      color: #101820;
+      font: inherit;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      background: #152b32;
+      border: 2px solid #70e1c1;
+      border-radius: 10px;
+      touch-action: none;
+    }
+
+    p { color: #c3d5d1; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>パドルゲーム</h1>
+
+    <div class="buttons">
+      <button id="modeButton">モード：ブロック崩し</button>
+      <button id="paddleButton">妨害パドル：ON</button>
+    </div>
+
+    <canvas id="game" width="800" height="450"></canvas>
+    <p id="controls">スマホ：画面を左右にスワイプしてパドルを操作</p>
+    <p>パソコン：ブロック崩しは ← / →、壁打ちは W / S、対戦は W / S と ↑ / ↓。スペースで開始・一時停止</p>
+  </main>
+
+  <script>
+    const canvas = document.querySelector("#game");
+    const ctx = canvas.getContext("2d");
+    const modeButton = document.querySelector("#modeButton");
+    const paddleButton = document.querySelector("#paddleButton");
+    const controls = document.querySelector("#controls");
+
+    const W = 800;
+    const H = 450;
+    const ballRadius = 8;
+    const keys = new Set();
+
+    const modes = ["breakout", "wall", "versus"];
+    const modeNames = {
+      breakout: "ブロック崩し",
+      wall: "壁打ち",
+      versus: "対戦"
+    };
+
+    let mode = "breakout";
+    let running = false;
+    let ball;
+    let obstacles = [];
+    let blocks = [];
+
+    let rallyCount = 0;
+    let bestRally = 0;
+    let blocksBroken = 0;
+    let bestBlocksBroken = 0;
+    let lives = 3;
+    let leftScore = 0;
+    let rightScore = 0;
+
+    const enabled = { movingPaddle: true };
+
+    const left = { x: 28, y: 181, w: 12, h: 88 };
+    const right = { x: 760, y: 181, w: 12, h: 88 };
+    const breakerPaddle = { x: 350, y: 410, w: 100, h: 14 };
+
+    function resetBall(direction = Math.random() < 0.5 ? -1 : 1) {
+      if (mode === "breakout") {
+        ball = {
+          x: W / 2,
+          y: 330,
+          vx: (Math.random() < 0.5 ? -1 : 1) * 4,
+          vy: -5
+        };
+      } else {
+        ball = {
+          x: W / 2,
+          y: H / 2,
+          vx: direction * 5,
+          vy: (Math.random() * 4 - 2) || 1
+        };
+      }
+    }
+
+    function createObstacles() {
+      obstacles = [];
+
+      // 妨害パドルを3〜6個、ランダムな速度・位置で配置
+      const paddleCount = 3 + Math.floor(Math.random() * 4);
+
+      for (let i = 0; i < paddleCount; i++) {
+        obstacles.push({
+          type: "movingPaddle",
+          x: 125 + i * (550 / Math.max(1, paddleCount - 1)),
+          y: 30 + Math.random() * 300,
+          w: 12,
+          h: 55 + Math.random() * 35,
+          speed: 1.5 + Math.random() * 3.5,
+          direction: Math.random() < 0.5 ? -1 : 1,
+          color: "#ff7b54"
+        });
+      }
+
+      createBlocks();
+    }
+
+    function createBlocks() {
+      blocks = [];
+
+      const colors = ["#ff5d8f", "#9b5de5", "#00bbf9", "#00f5d4", "#f15bb5"];
+      const columns = 10;
+      const rows = 10;
+      const blockW = 54;
+      const blockH = 18;
+      const gap = 7;
+      const startX = (W - (columns * blockW + (columns - 1) * gap)) / 2;
+
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < columns; col++) {
+          blocks.push({
+            x: startX + col * (blockW + gap),
+            y: 55 + row * (blockH + 7),
+            w: blockW,
+            h: blockH,
+            color: colors[row % colors.length]
+          });
+        }
+      }
+    }
+
+    function moveWallPaddle(y) {
+      left.y = Math.max(0, Math.min(H - left.h, y - left.h / 2));
+    }
+
+    function moveBreakerPaddle(x) {
+      breakerPaddle.x = Math.max(
+        0,
+        Math.min(W - breakerPaddle.w, x - breakerPaddle.w / 2)
+      );
+    }
+
+    // ボールと四角形の衝突判定・反射
+    function bounceFromRect(rect) {
+      const ballLeft = ball.x - ballRadius;
+      const ballRight = ball.x + ballRadius;
+      const ballTop = ball.y - ballRadius;
+      const ballBottom = ball.y + ballRadius;
+
+      if (
+        ballRight <= rect.x ||
+        ballLeft >= rect.x + rect.w ||
+        ballBottom <= rect.y ||
+        ballTop >= rect.y + rect.h
+      ) {
+        return false;
+      }
+
+      const overlapLeft = ballRight - rect.x;
+      const overlapRight = rect.x + rect.w - ballLeft;
+      const overlapTop = ballBottom - rect.y;
+      const overlapBottom = rect.y + rect.h - ballTop;
+      const overlapX = Math.min(overlapLeft, overlapRight);
+      const overlapY = Math.min(overlapTop, overlapBottom);
+
+      if (overlapX < overlapY) {
+        if (overlapLeft < overlapRight) {
+          ball.x = rect.x - ballRadius;
+        } else {
+          ball.x = rect.x + rect.w + ballRadius;
+        }
+        ball.vx *= -1;
+      } else {
+        if (overlapTop < overlapBottom) {
+          ball.y = rect.y - ballRadius;
+        } else {
+          ball.y = rect.y + rect.h + ballRadius;
+        }
+        ball.vy *= -1;
+      }
+
+      return true;
+    }
+
+    function bouncePlayerPaddle(paddle, movingToward, isLeftPaddle = false) {
+      const overlaps =
+        ball.x + ballRadius > paddle.x &&
+        ball.x - ballRadius < paddle.x + paddle.w &&
+        ball.y + ballRadius > paddle.y &&
+        ball.y - ballRadius < paddle.y + paddle.h;
+
+      if (!overlaps || !movingToward) return false;
+
+      const offset =
+        (ball.y - (paddle.y + paddle.h / 2)) / (paddle.h / 2);
+
+      ball.vx *= -1.03;
+      ball.vy = offset * 5;
+
+      if (mode === "wall" && isLeftPaddle) {
+        rallyCount++;
+        bestRally = Math.max(bestRally, rallyCount);
+      }
+
+      return true;
+    }
+
+    function updateObstacles() {
+      if (!enabled.movingPaddle) return;
+
+      for (const obstacle of obstacles) {
+        obstacle.y += obstacle.speed * obstacle.direction;
+
+        if (obstacle.y <= 0 || obstacle.y + obstacle.h >= H) {
+          obstacle.direction *= -1;
+          obstacle.y = Math.max(0, Math.min(H - obstacle.h, obstacle.y));
+        }
+      }
+    }
+
+    function updateObstacleCollisions() {
+      if (!enabled.movingPaddle) return;
+
+      for (const obstacle of obstacles) {
+        bounceFromRect(obstacle);
+      }
+    }
+
+    function updateWallMode() {
+      if (keys.has("w")) left.y -= 6;
+      if (keys.has("s")) left.y += 6;
+      left.y = Math.max(0, Math.min(H - left.h, left.y));
+
+      if (ball.y - ballRadius <= 0) {
+        ball.y = ballRadius;
+        ball.vy = Math.abs(ball.vy);
+      } else if (ball.y + ballRadius >= H) {
+        ball.y = H - ballRadius;
+        ball.vy = -Math.abs(ball.vy);
+      }
+
+      if (ball.vx > 0 && ball.x + ballRadius >= W) {
+        ball.x = W - ballRadius;
+        ball.vx = -Math.abs(ball.vx);
+      }
+
+      bouncePlayerPaddle(left, ball.vx < 0, true);
+
+      if (ball.x + ballRadius < 0) {
+        bestRally = Math.max(bestRally, rallyCount);
+        rallyCount = 0;
+        running = false;
+        resetBall(-1);
+      }
+    }
+
+    function updateVersusMode() {
+      if (keys.has("w")) left.y -= 6;
+      if (keys.has("s")) left.y += 6;
+      if (keys.has("arrowup")) right.y -= 6;
+      if (keys.has("arrowdown")) right.y += 6;
+
+      left.y = Math.max(0, Math.min(H - left.h, left.y));
+      right.y = Math.max(0, Math.min(H - right.h, right.y));
+
+      if (ball.y - ballRadius <= 0) {
+        ball.y = ballRadius;
+        ball.vy = Math.abs(ball.vy);
+      } else if (ball.y + ballRadius >= H) {
+        ball.y = H - ballRadius;
+        ball.vy = -Math.abs(ball.vy);
+      }
+
+      bouncePlayerPaddle(left, ball.vx < 0);
+      bouncePlayerPaddle(right, ball.vx > 0);
+
+      if (ball.x + ballRadius < 0) {
+        rightScore++;
+        running = false;
+        resetBall(1);
+      } else if (ball.x - ballRadius > W) {
+        leftScore++;
+        running = false;
+        resetBall(-1);
+      }
+    }
+
+    function updateBreakoutMode() {
+      if (keys.has("arrowleft")) breakerPaddle.x -= 7;
+      if (keys.has("arrowright")) breakerPaddle.x += 7;
+
+      breakerPaddle.x = Math.max(
+        0,
+        Math.min(W - breakerPaddle.w, breakerPaddle.x)
+      );
+
+      if (ball.x - ballRadius <= 0) {
+        ball.x = ballRadius;
+        ball.vx = Math.abs(ball.vx);
+      } else if (ball.x + ballRadius >= W) {
+        ball.x = W - ballRadius;
+        ball.vx = -Math.abs(ball.vx);
+      }
+
+      if (ball.y - ballRadius <= 0) {
+        ball.y = ballRadius;
+        ball.vy = Math.abs(ball.vy);
+      }
+
+      // 下のパドルで打ち返す
+      const paddleRect = {
+        x: breakerPaddle.x,
+        y: breakerPaddle.y,
+        w: breakerPaddle.w,
+        h: breakerPaddle.h
+      };
+
+      if (ball.vy > 0 && bounceFromRect(paddleRect)) {
+        const hitPosition =
+          (ball.x - (breakerPaddle.x + breakerPaddle.w / 2)) /
+          (breakerPaddle.w / 2);
+
+        ball.vy = -Math.max(4, Math.abs(ball.vy));
+        ball.vx = hitPosition * 5;
+      }
+
+      // ボールが当たったブロックを消して、記録を更新
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        if (bounceFromRect(blocks[i])) {
+          blocks.splice(i, 1);
+          blocksBroken++;
+          bestBlocksBroken = Math.max(bestBlocksBroken, blocksBroken);
+          break;
+        }
+      }
+
+      if (ball.y - ballRadius > H) {
+        lives--;
+        running = false;
+
+        if (lives <= 0) {
+          lives = 3;
+          blocksBroken = 0;
+          createBlocks();
+        }
+
+        resetBall();
+      }
+
+      // 100個すべて壊したらライフを最大まで回復して次の面へ
+      if (blocks.length === 0) {
+        lives = 3;
+        running = false;
+        createBlocks();
+        resetBall();
+      }
+    }
+
+    function update() {
+      if (!running) return;
+
+      updateObstacles();
+
+      ball.x += ball.vx;
+      ball.y += ball.vy;
+
+      if (mode === "wall") {
+        updateWallMode();
+      } else if (mode === "versus") {
+        updateVersusMode();
+      } else {
+        updateBreakoutMode();
+      }
+
+      updateObstacleCollisions();
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+      ctx.textAlign = "center";
+
+      if (mode === "wall") {
+        ctx.fillStyle = "#70e1c1";
+        for (let y = 10; y < H; y += 28) {
+          ctx.fillRect(W / 2 - 2, y, 4, 14);
+        }
+
+        ctx.fillStyle = "#f4f4f4";
+        ctx.font = "18px system-ui";
+        ctx.fillText(
+          `今回：${rallyCount}回　自己ベスト：${bestRally}回`,
+          W / 2,
+          30
+        );
+
+        ctx.fillStyle = "#70e1c1";
+        ctx.fillRect(left.x, left.y, left.w, left.h);
+      }
+
+      if (mode === "versus") {
+        ctx.fillStyle = "#70e1c1";
+        for (let y = 10; y < H; y += 28) {
+          ctx.fillRect(W / 2 - 2, y, 4, 14);
+        }
+
+        ctx.font = "bold 40px system-ui";
+        ctx.fillStyle = "#f4f4f4";
+        ctx.fillText(leftScore, W * 0.25, 55);
+        ctx.fillText(rightScore, W * 0.75, 55);
+
+        ctx.fillStyle = "#70e1c1";
+        ctx.fillRect(left.x, left.y, left.w, left.h);
+        ctx.fillRect(right.x, right.y, right.w, right.h);
+      }
+
+      if (mode === "breakout") {
+        ctx.fillStyle = "#f4f4f4";
+        ctx.font = "18px system-ui";
+        ctx.fillText(
+          `壊したブロック：${blocksBroken}　自己最高：${bestBlocksBroken}　ライフ：${lives}/3`,
+          W / 2,
+          30
+        );
+
+        for (const block of blocks) {
+          ctx.fillStyle = block.color;
+          ctx.fillRect(block.x, block.y, block.w, block.h);
+        }
+
+        ctx.fillStyle = "#70e1c1";
+        ctx.fillRect(
+          breakerPaddle.x,
+          breakerPaddle.y,
+          breakerPaddle.w,
+          breakerPaddle.h
+        );
+      }
+
+      if (enabled.movingPaddle) {
+        for (const obstacle of obstacles) {
+          ctx.fillStyle = obstacle.color;
+          ctx.fillRect(obstacle.x, obstacle.y, obstacle.w, obstacle.h);
+        }
+      }
+
+      ctx.fillStyle = "#f4f4f4";
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ballRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (!running) {
+        ctx.font = "20px system-ui";
+        ctx.fillStyle = "#f4f4f4";
+        ctx.fillText("タップまたはスペースキーで開始", W / 2, H - 14);
+      }
+    }
+
+    paddleButton.addEventListener("click", () => {
+      enabled.movingPaddle = !enabled.movingPaddle;
+      paddleButton.textContent =
+        `妨害パドル：${enabled.movingPaddle ? "ON" : "OFF"}`;
+    });
+
+    modeButton.addEventListener("click", () => {
+      const index = modes.indexOf(mode);
+      mode = modes[(index + 1) % modes.length];
+
+      running = false;
+      rallyCount = 0;
+      blocksBroken = 0;
+      lives = 3;
+      leftScore = 0;
+      rightScore = 0;
+      left.y = 181;
+      right.y = 181;
+      breakerPaddle.x = 350;
+
+      createObstacles();
+      resetBall();
+
+      modeButton.textContent = `モード：${modeNames[mode]}`;
+
+      if (mode === "wall") {
+        controls.textContent =
+          "スマホ：画面の左半分を上下にスワイプして操作";
+      } else if (mode === "versus") {
+        controls.textContent =
+          "スマホ：画面の左半分で左パドル、右半分で右パドルを操作";
+      } else {
+        controls.textContent =
+          "スマホ：画面を左右にスワイプしてパドルを操作";
+      }
+    });
+
+    window.addEventListener("keydown", (event) => {
+      const key = event.key.toLowerCase();
+
+      if (
+        [" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)
+      ) {
+        event.preventDefault();
+      }
+
+      keys.add(key);
+      if (key === " ") running = !running;
+    });
+
+    window.addEventListener("keyup", (event) => {
+      keys.delete(event.key.toLowerCase());
+    });
+
+    function moveByPointer(event) {
+      const rect = canvas.getBoundingClientRect();
+      const x = (event.clientX - rect.left) * (W / rect.width);
+      const y = (event.clientY - rect.top) * (H / rect.height);
+
+      if (mode === "wall") {
+        if (x < W / 2) moveWallPaddle(y);
+      } else if (mode === "versus") {
+        const target = x < W / 2 ? left : right;
+        target.y = Math.max(0, Math.min(H - target.h, y - target.h / 2));
+      } else {
+        moveBreakerPaddle(x);
+      }
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      canvas.setPointerCapture(event.pointerId);
+      moveByPointer(event);
+      if (!running) running = true;
+    });
+
+    canvas.addEventListener("pointermove", (event) => {
+      if (event.buttons || event.pointerType === "touch") {
+        moveByPointer(event);
+      }
+    });
+
+    createObstacles();
+    resetBall();
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+  </script>
+</body>
+</html>
